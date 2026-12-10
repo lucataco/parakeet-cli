@@ -1,7 +1,10 @@
 use crate::segments::{FRAME_SAMPLES, Segment};
 use crate::{
     audio,
-    model::ParakeetModel,
+    model::{
+        ParakeetModel,
+        bias::{Bias, DEFAULT_BOOST},
+    },
     vad::{SileroVad, VAD_CHUNK_SAMPLES},
 };
 use anyhow::{Context, Result};
@@ -12,7 +15,14 @@ use std::time::Instant;
 pub struct Recognizer {
     model: ParakeetModel,
     vad: SileroVad,
+    /// The terms the current bias was built from, to skip rebuilding it when
+    /// the next session names the same ones.
+    vocabulary: Vec<String>,
+    bias: Option<Bias>,
 }
+
+/// Overrides the vocabulary boost (nats) for tuning; unset in normal use.
+pub const VOCABULARY_BOOST_ENV: &str = "PARAKEET_VOCABULARY_BOOST";
 
 /// Seconds spent in each recognition stage, summed over a session's segments.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -30,6 +40,9 @@ pub struct SessionResult {
     pub failed_segments: u64,
     pub dropped_samples: u64,
     pub message: Option<String>,
+    /// The microphone went away while recording; `text` is what it delivered
+    /// before that.
+    pub capture_lost: bool,
     pub duration: f64,
     pub inference_time: f64,
     pub stages: StageTimes,
@@ -51,20 +64,41 @@ impl Recognizer {
         Ok(Self {
             model: ParakeetModel::load(model_dir, coreml, false)?,
             vad: SileroVad::load(vad_path, false)?,
+            vocabulary: Vec::new(),
+            bias: None,
         })
+    }
+
+    /// Sets the words the next decodes should favour. An empty list turns the
+    /// bias off. Returns how many terms the model's pieces could spell.
+    pub fn set_vocabulary(&mut self, terms: &[String]) -> usize {
+        if terms != self.vocabulary.as_slice() {
+            let boost = std::env::var(VOCABULARY_BOOST_ENV)
+                .ok()
+                .and_then(|value| value.trim().parse::<f32>().ok())
+                .filter(|boost| boost.is_finite() && *boost >= 0.0)
+                .unwrap_or(DEFAULT_BOOST);
+            self.bias = Bias::new(&self.model.tokenizer, terms, boost);
+            self.vocabulary = terms.to_vec();
+        }
+        self.bias.as_ref().map_or(0, Bias::terms)
     }
 
     pub fn append(&mut self, segment: Segment, result: &mut SessionResult) {
         result.duration += (segment.owned_end - segment.owned_start) as f64 / 16000.0;
         let started = Instant::now();
         let stages = &mut result.stages;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.transcribe(segment, stages)
-        }))
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "Recognition panicked while processing a segment"
-            ))
+        // The segment's audio is still here, so one that fails is tried once
+        // more before its speech is counted as lost.
+        let outcome = twice(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.transcribe(&segment, stages)
+            }))
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "Recognition panicked while processing a segment"
+                ))
+            })
         });
         match outcome {
             Ok(tokens) => result.tokens.extend(tokens),
@@ -83,7 +117,7 @@ impl Recognizer {
     pub fn preview(&mut self, segment: Segment) -> Option<Vec<usize>> {
         let mut discarded = StageTimes::default();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.transcribe(segment, &mut discarded)
+            self.transcribe(&segment, &mut discarded)
         }))
         .ok()
         .and_then(|outcome| outcome.ok())
@@ -93,8 +127,18 @@ impl Recognizer {
         self.model.tokenizer.decode(tokens)
     }
 
-    fn transcribe(&mut self, segment: Segment, stages: &mut StageTimes) -> Result<Vec<usize>> {
+    fn transcribe(&mut self, segment: &Segment, stages: &mut StageTimes) -> Result<Vec<usize>> {
         let started = Instant::now();
+        // The end of a take is cut at its last loud sample, and a quiet word
+        // ending is quieter than that. What the voice-activity model still
+        // hears as speech goes back in. If the model fails here the segment is
+        // read as it was cut.
+        self.vad.reset();
+        let spoken_tail = segment
+            .speech_in_trimmed_tail(|chunk| self.vad.process_chunk(chunk))
+            .unwrap_or(0);
+        let restored = (spoken_tail > 0).then(|| segment.restoring_tail(spoken_tail));
+        let segment = restored.as_ref().unwrap_or(segment);
         self.vad.reset();
         let mut speech = false;
         for chunk in segment.samples.chunks(VAD_CHUNK_SAMPLES) {
@@ -129,15 +173,52 @@ impl Recognizer {
             valid as i64,
             self.model.tokenizer.blank_id,
             start..end,
+            self.bias.as_ref(),
         );
         stages.decoder += started.elapsed().as_secs_f64();
         tokens
     }
 }
 
+/// Runs `attempt`, and once more if it fails.
+fn twice<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    attempt().or_else(|error| {
+        eprintln!("Segment failed; trying it once more: {error:#}");
+        attempt()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_attempt_is_made_once_more_and_no_further() {
+        let mut calls = 0;
+        let recovered = twice(|| {
+            calls += 1;
+            anyhow::ensure!(calls > 1, "transient");
+            Ok(calls)
+        });
+        assert_eq!(recovered.unwrap(), 2);
+
+        let mut calls = 0;
+        let failed: Result<()> = twice(|| {
+            calls += 1;
+            anyhow::bail!("persistent")
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 2);
+
+        let mut calls = 0;
+        let first_time = twice(|| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(first_time.is_ok());
+        assert_eq!(calls, 1, "a success is not repeated");
+    }
+
     #[test]
     fn empty_capture_with_drops_is_failure_not_silence() {
         let result = SessionResult {

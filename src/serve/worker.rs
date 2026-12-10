@@ -44,6 +44,7 @@ fn next_event(job: &Job, previews_open: bool) -> Event {
 
 pub(super) fn run(mut recognizer: Recognizer, jobs: Receiver<Job>, state: State, clipboard: bool) {
     for job in jobs {
+        recognizer.set_vocabulary(&job.vocabulary);
         let mut result = SessionResult::default();
         let mut finished = false;
         let mut previews_open = true;
@@ -55,7 +56,12 @@ pub(super) fn run(mut recognizer: Recognizer, jobs: Receiver<Job>, state: State,
                         recognizer.append(segment, &mut result);
                     }
                 }
-                Event::Collected(Collected::Done { dropped, error }) => {
+                Event::Collected(Collected::Done {
+                    dropped,
+                    error,
+                    lost,
+                }) => {
+                    result.capture_lost = lost;
                     result.dropped_samples += dropped;
                     if error.is_some() {
                         result.message = error;

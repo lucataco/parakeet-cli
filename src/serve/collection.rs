@@ -68,7 +68,13 @@ impl PrerollRing {
 
 pub(super) enum Collected {
     Segment(Segment),
-    Done { dropped: u64, error: Option<String> },
+    Done {
+        dropped: u64,
+        error: Option<String>,
+        /// The microphone went away mid-session; the segments already sent
+        /// are what it delivered before that.
+        lost: bool,
+    },
 }
 
 pub(super) struct CaptureEnd {
@@ -200,6 +206,7 @@ fn fail(attach: Attach, message: String) {
     let _ = attach.tx.send(Collected::Done {
         dropped: 0,
         error: Some(message),
+        lost: false,
     });
 }
 
@@ -222,6 +229,7 @@ fn record(capture: &Capture, attach: Attach, preroll: Vec<f32>) -> bool {
     let mut dropped = 0;
     let dropped_before = capture.stats.dropped.load(Ordering::Relaxed);
     let mut error = None;
+    let mut lost = false;
     let capture_start = std::time::Instant::now();
     let emit_tick = |tick, decoded| {
         if let Some(event) = protocol::tick(&job_id, tick, decoded) {
@@ -260,11 +268,13 @@ fn record(capture: &Capture, attach: Attach, preroll: Vec<f32>) -> bool {
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(_) => {
                 error = Some("Audio capture disconnected".into());
+                lost = true;
                 break;
             }
         }
         if capture.stats.errors.load(Ordering::Relaxed) > 0 {
             error = Some("The audio device reported a capture error".into());
+            lost = true;
             break;
         }
     }
@@ -292,7 +302,11 @@ fn record(capture: &Capture, attach: Attach, preroll: Vec<f32>) -> bool {
     );
     dropped += ((capture.stats.dropped.load(Ordering::Relaxed) - dropped_before) * 16000)
         .div_ceil(capture.sample_rate as u64);
-    let _ = tx.send(Collected::Done { dropped, error });
+    let _ = tx.send(Collected::Done {
+        dropped,
+        error,
+        lost,
+    });
     stay_warm
 }
 
