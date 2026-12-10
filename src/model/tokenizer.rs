@@ -70,6 +70,21 @@ impl Tokenizer {
     pub fn vocab_size(&self) -> usize {
         self.vocab.len()
     }
+
+    /// Every piece with its id, in id order.
+    pub fn pieces(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.vocab
+            .iter()
+            .enumerate()
+            .map(|(id, piece)| (id, piece.as_str()))
+    }
+
+    /// A tokenizer over `vocab`, whose last entry is the blank.
+    #[cfg(test)]
+    pub(crate) fn from_pieces(vocab: Vec<String>) -> Self {
+        let blank_id = vocab.len().saturating_sub(1);
+        Self { vocab, blank_id }
+    }
 }
 
 #[cfg(test)]

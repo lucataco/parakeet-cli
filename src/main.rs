@@ -27,13 +27,15 @@ async fn main() -> Result<()> {
         Commands::Transcribe {
             session,
             partials,
+            vocabulary,
             file,
             model_dir,
             format,
             coreml,
         } => {
             if session {
-                let result = serve::replay(&file, &model_dir, coreml, partials).await?;
+                let result =
+                    serve::replay(&file, &model_dir, coreml, partials, &vocabulary).await?;
                 if format == "json" {
                     println!("{}", result.completion("replay"));
                 } else {

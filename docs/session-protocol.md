@@ -13,10 +13,16 @@ Send one newline-terminated command per Unix socket connection:
 ```json
 {"command":"start","session_id":"a-client-generated-unique-id"}
 {"command":"start","session_id":"…","partials":true}
+{"command":"start","session_id":"…","vocabulary":["Superkeet","kubectl"]}
 {"command":"stop","session_id":"a-client-generated-unique-id"}
 ```
 
-Replies include `status`, `state`, `session_id`, and `protocol_version`. `start`
+A command may be up to 64 KiB (v0.1.14; 4 KiB before).
+
+Replies include `status`, `state`, `session_id`, and `protocol_version`. Since
+v0.1.14 they also carry `features`, the abilities added without a protocol bump:
+`["vocabulary","early_start","capture_lost"]`. A client checks the list before
+relying on one; an engine without the list has none of them. `start`
 acknowledges only after the microphone stream starts. A busy engine rejects a
 second start. `stop` acknowledges the request while the engine remains busy;
 only `complete` ends the session. Supplied IDs must match for stop/cancel.
@@ -30,6 +36,9 @@ only `complete` ends the session. Supplied IDs must match for stop/cancel.
 {"type":"transcribing","session_id":"…"}
 {"type":"complete","session_id":"…","status":"ok","text":"First line.\nSecond line.","failed_segments":0,"dropped_samples":0,"duration":12.0,"inference_time":0.8,"stages":{"vad":0.1,"mel":0.05,"encoder":0.6,"decoder":0.05},"message":null}
 ```
+
+`complete` also carries `capture_lost` (v0.1.14), described under
+[Losing the microphone](#losing-the-microphone).
 
 `stages` splits `inference_time` into seconds spent in VAD, the mel spectrogram,
 the encoder, and the decoder, summed over the session's segments. A segment with
@@ -161,6 +170,138 @@ tick that reports a decode is always written after that decode's `partial`.
 
 Cost: `start` loads the session's Silero instance (about 17 ms on Apple Silicon)
 and each 32 ms chunk costs about 60 µs of CPU, under 0.2% of one core.
+
+## Vocabulary (v0.1.14)
+
+`start` may carry `vocabulary`: up to 256 words or names, each up to 80
+characters, that the client expects to hear. `capture` does not take one. The
+list applies to that session only; a `start` without it favours nothing.
+`transcribe --session --vocabulary <TERM>` (repeatable) replays a file the same
+way and prints how many of the terms the model's pieces can spell.
+
+How it works (`src/model/bias.rs`): the terms are compiled into a trie over
+every way the tokenizer's pieces can spell them. At a frame where the model
+emits a piece, the pieces that start or continue a term get 8 nats added to
+their logit, so a term wins where the model already found it nearly as likely
+as its first choice. The bias never turns a blank into a piece, so it cannot
+write into silence.
+
+Greedy decoding cannot take a choice back, so a boosted piece opens a trial
+with a decoder checkpoint. The trial stands only if all of these hold;
+otherwise the decoder returns to the checkpoint and reads that stretch as it
+would have without the list:
+
+- the whole term follows and ends at a word boundary;
+- over its boosted pieces the term was at most 1.25 × the boost behind the
+  model's own choices in total;
+- its pieces are no more than 5 encoder frames apart inside a word and 12
+  between the words of a term;
+- it has at least four fifths of the letters that a plain reading of the same
+  frames wrote. Each segment is decoded without the list first to have that
+  reading; without the check a term swallowed its neighbours ("I have no
+  notion" came out as "I have Notion").
+
+The word after a term keeps the plain reading's letter case, because the model
+otherwise capitalises it as if in a title ("Homebrew Cask").
+
+What a client should expect:
+
+- A listed term is written with the client's spelling and case wherever the
+  model hears it, including where the speaker meant the everyday word: with
+  `Linear` listed, "a linear search" can come out as "a Linear search".
+- Words that sound like a listed term can be rewritten to it ("cloud flared"
+  became "Cloudflare" in two control clips).
+- A session with a vocabulary decodes every segment twice. The decoder is the
+  smallest stage (about 5% of inference time; see `stages`).
+- If the favoured pass fails, the plain reading is used and the failure is
+  written to stderr.
+- `PARAKEET_VOCABULARY_BOOST=<nats>` in the daemon's environment overrides the
+  boost, for measurement.
+
+Measured on 96 synthetic clips (macOS `say`, three US English voices, INT8
+model): 36 sentences holding 99 occurrences of 30 listed names, and 60 control
+clips of everyday sentences with the same 30 names listed.
+
+| Boost (nats) | Names written exactly | Control clips changed | Target clips that lost words |
+|---|---|---|---|
+| none | 21 of 99 | – | – |
+| 6 | 51 of 99 | 2 of 60 | 0 |
+| 8 (default) | 58 of 99 | 5 of 60 | 0 |
+| 10 | 58 of 99 | 8 of 60 | 0 |
+
+The control changes at the default: "parakeet" capitalised to the listed
+"Parakeet" in two clips, "a linear equation" to "a Linear equation" in one,
+and "the cloud flared orange" to "the Cloudflare orange" in two.
+
+No human recordings have been measured. A name the model hears as quite
+different sounds ("kubectl" as "cube control") stays wrong at any boost that
+leaves the controls alone; a client-side "sounds like" rule covers those.
+
+## Starting before the model has loaded (v0.1.14)
+
+`serve` opens its socket before it loads the recognizer, so it answers `status`
+within tens of milliseconds of launch instead of after the load (about 0.6 s on
+an M2 Pro, INT8). A `start` that arrives during the load opens the microphone
+at once and is acknowledged as usual; its audio waits in the session's queues
+and is recognised once the model is ready. Measured here: `status` answered
+17 ms after launch against 624 to 886 ms for v0.1.13, and a `start` sent at
+launch was acknowledged at 58 ms with the session's text complete. That
+measurement used the file device below, not a physical microphone.
+
+If the model cannot be loaded, the daemon writes `Could not load the speech
+model: …` to stderr, removes its socket and pid file, and exits with status 1.
+A session started meanwhile ends with the process.
+
+## Losing the microphone
+
+When the input device disconnects or reports a stream error during a session,
+the session ends on its own without a `stop`: the audio captured up to then is
+recognised and `complete` arrives with status `partial` (or `error` when no
+text was recovered), the reason in `message`, and, since v0.1.14,
+`"capture_lost": true`. `capture_lost` is `false` on every other completion,
+so a client can tell a lost device from audio that failed to decode.
+
+A segment whose recognition fails or panics is tried once more before it is
+counted in `failed_segments` (v0.1.14).
+
+## The end of a take
+
+`stop` cuts trailing audio quieter than 0.01 of full scale and pads 0.3 s of
+silence, so room tone after the last word is not read as speech. Quiet word
+endings fall under that level too. Since v0.1.14 the cut audio is kept beside
+the segment and the Silero model, primed with up to a second of what precedes
+it, is asked where speech ends inside it; the part up to the last chunk it
+scores as speech (probability 0.5 or more) is put back before decoding.
+
+Measured on 30 synthetic clips per level with added room tone, counting takes
+whose last word came out right:
+
+| Peak level | v0.1.13 cut | v0.1.14 | Nothing cut |
+|---|---|---|---|
+| 0.5 | 28 | 29 | 28 |
+| 0.1 | 17 | 25 | 26 |
+| 0.05 | 15 | 21 | 22 |
+| 0.03 | 10 | 18 | 17 |
+| 0.02 | 12 | 16 | 15 |
+
+No clip gained invented words after its last one. The model reads a take as a
+whole, so restoring a tail can also change words earlier in it: of 198
+normal-level clips in ten languages, 41 read differently from v0.1.13 without
+any vocabulary, 17 with fewer word errors and 9 with more (299 errors against
+285 in 2,165 words). Two known cases that got worse: Superkeet's
+`repeated-answers` fixture, wrong in both versions, went from "AAA a grade, a
+grade" to "AAA agrade, agrade."; and an English sentence followed by French
+from a voice the model cannot read came back empty where v0.1.13 kept the
+English sentence. A file cut at the old trim point reads identically in both
+versions.
+
+## A file as the microphone (v0.1.14)
+
+`serve --device file:/path/to/recording.wav` plays a WAV file in real time in
+place of an input device, so the daemon can be driven end to end without a
+microphone. The end of the file is reported as a device disconnect. It is a
+test device and replaces capture only; everything after capture is the code a
+real session runs.
 
 ## Keeping the microphone warm between sessions
 

@@ -1,10 +1,21 @@
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{Receiver, Sender};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
+
+/// A device name that starts with this plays a WAV file in place of a
+/// microphone: `--device file:/path/to/recording.wav`.
+pub const FILE_DEVICE_PREFIX: &str = "file:";
+/// How much audio the file device delivers at a time (10 ms), like a
+/// microphone callback.
+const FILE_CHUNK: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 pub struct CaptureStats {
@@ -13,7 +24,8 @@ pub struct CaptureStats {
 }
 
 pub struct Capture {
-    stream: cpal::Stream,
+    /// `None` for the file device, which has no audio stream to pause.
+    stream: Option<cpal::Stream>,
     accepting: Arc<Mutex<bool>>,
     pub receiver: Receiver<Vec<f32>>,
     pub sample_rate: u32,
@@ -22,6 +34,12 @@ pub struct Capture {
 
 impl Capture {
     pub fn start(name: &Option<String>) -> Result<Self> {
+        if let Some(path) = name
+            .as_deref()
+            .and_then(|name| name.strip_prefix(FILE_DEVICE_PREFIX))
+        {
+            return Self::play_file(Path::new(path));
+        }
         let host = cpal::default_host();
         let device = if let Some(name) = name {
             host.input_devices()?
@@ -63,7 +81,7 @@ impl Capture {
         };
         stream.play()?;
         Ok(Self {
-            stream,
+            stream: Some(stream),
             accepting,
             receiver,
             sample_rate,
@@ -76,8 +94,42 @@ impl Capture {
             .accepting
             .lock()
             .map_err(|_| anyhow::anyhow!("Capture gate failed"))? = false;
-        self.stream.pause()?;
+        if let Some(stream) = &self.stream {
+            stream.pause()?;
+        }
         Ok(())
+    }
+
+    /// Plays `path` at the speed it was recorded, for exercising the daemon
+    /// without a microphone. Every session starts the file from the beginning.
+    /// When the file ends the device goes away, as an unplugged microphone
+    /// does, so a session still recording then ends with what it heard.
+    fn play_file(path: &Path) -> Result<Self> {
+        let samples = crate::audio::load_wav_file(path, false)?;
+        let sample_rate = crate::audio::TARGET_SAMPLE_RATE;
+        let (tx, receiver) = crossbeam_channel::bounded(256);
+        let stats = Arc::new(CaptureStats::default());
+        let accepting = Arc::new(Mutex::new(true));
+        let (feed_stats, gate) = (stats.clone(), accepting.clone());
+        let chunk = (sample_rate as usize * FILE_CHUNK.as_millis() as usize / 1_000).max(1);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            for (index, samples) in samples.chunks(chunk).enumerate() {
+                let due = started + FILE_CHUNK * (index as u32 + 1);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                if !gate.lock().is_ok_and(|accepting| *accepting) {
+                    return;
+                }
+                enqueue(&tx, samples.to_vec(), &feed_stats);
+            }
+        });
+        Ok(Self {
+            stream: None,
+            accepting,
+            receiver,
+            sample_rate,
+            stats,
+        })
     }
 }
 

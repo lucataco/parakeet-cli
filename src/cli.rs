@@ -55,6 +55,12 @@ pub enum Commands {
         )]
         #[arg(long, requires = "session")]
         partials: bool,
+
+        #[arg(
+            help = "With --session: a word or name to favour while decoding, as the daemon's `vocabulary` does. Repeat for more"
+        )]
+        #[arg(long, requires = "session", value_name = "TERM")]
+        vocabulary: Vec<String>,
         #[arg(help = "Path to the audio file (WAV)")]
         file: PathBuf,
 

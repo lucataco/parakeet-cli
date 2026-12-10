@@ -43,11 +43,73 @@ pub const PAUSE_PREVIEW_MIN_GAP_SAMPLES: usize = 4_000;
 /// MacBook rest is ~0.002 peak; voiced speech on that path is typically >0.05.
 const TRAILING_ROOM_TONE: f32 = 0.01;
 
+/// Speech probability at which a 512-sample chunk counts as speech.
+const SPEECH_PROBABILITY: f32 = 0.5;
+/// 16 kHz samples the voice-activity model takes at a time.
+const SPEECH_CHUNK_SAMPLES: usize = 512;
+/// Kept audio replayed to the voice-activity model before the trimmed tail, so
+/// it hears the tail as the end of a sentence and not as a cold start (1 s).
+const TAIL_CONTEXT_SAMPLES: usize = SPEECH_CHUNK_SAMPLES * 31;
+
 #[derive(Debug)]
 pub struct Segment {
     pub samples: Vec<f32>,
     pub owned_start: usize,
     pub owned_end: usize,
+    /// The last segment only: the audio after the last loud sample, which
+    /// `finish` left out as room tone. A quiet word ending is below the same
+    /// level, so the recognizer checks this for speech and puts it back.
+    pub trimmed_tail: Vec<f32>,
+}
+
+impl Segment {
+    /// How much of the trimmed tail is speech, by `speech_probability` (the
+    /// voice-activity model, one 512-sample chunk at a time): the end of its
+    /// last speech chunk, in samples from the start of the tail.
+    pub fn speech_in_trimmed_tail<E>(
+        &self,
+        mut speech_probability: impl FnMut(&[f32]) -> Result<f32, E>,
+    ) -> Result<usize, E> {
+        if self.trimmed_tail.is_empty() {
+            return Ok(0);
+        }
+        let kept = self
+            .samples
+            .len()
+            .saturating_sub(PREVIEW_TAIL_SILENCE_SAMPLES);
+        let context = kept.min(TAIL_CONTEXT_SAMPLES) / SPEECH_CHUNK_SAMPLES * SPEECH_CHUNK_SAMPLES;
+        for chunk in self.samples[kept - context..kept].chunks(SPEECH_CHUNK_SAMPLES) {
+            speech_probability(chunk)?;
+        }
+        let mut speech_end = 0;
+        for (index, chunk) in self.trimmed_tail.chunks(SPEECH_CHUNK_SAMPLES).enumerate() {
+            let mut padded = [0.0; SPEECH_CHUNK_SAMPLES];
+            padded[..chunk.len()].copy_from_slice(chunk);
+            if speech_probability(&padded)? >= SPEECH_PROBABILITY {
+                speech_end = index * SPEECH_CHUNK_SAMPLES + chunk.len();
+            }
+        }
+        Ok(speech_end)
+    }
+
+    /// This segment with the first `count` samples of its trimmed tail put
+    /// back before the silent run-out.
+    pub fn restoring_tail(&self, count: usize) -> Segment {
+        let count = count.min(self.trimmed_tail.len());
+        let kept = self
+            .samples
+            .len()
+            .saturating_sub(PREVIEW_TAIL_SILENCE_SAMPLES);
+        let mut samples = self.samples[..kept].to_vec();
+        samples.extend_from_slice(&self.trimmed_tail[..count]);
+        samples.extend(std::iter::repeat_n(0.0, PREVIEW_TAIL_SILENCE_SAMPLES));
+        Segment {
+            owned_start: self.owned_start,
+            owned_end: samples.len(),
+            samples,
+            trimmed_tail: self.trimmed_tail[count..].to_vec(),
+        }
+    }
 }
 
 /// A best-effort look at audio that has not yet been committed to a segment.
@@ -82,6 +144,7 @@ impl Segmenter {
                 samples: self.pending[..end + CONTEXT_SAMPLES].to_vec(),
                 owned_start: self.left_context,
                 owned_end: end,
+                trimmed_tail: Vec::new(),
             });
             self.pending.drain(..end - CONTEXT_SAMPLES);
             self.left_context = CONTEXT_SAMPLES;
@@ -95,12 +158,13 @@ impl Segmenter {
         if samples.len() <= start {
             return None;
         }
-        samples.truncate(owned_end_after_trimming_room_tone(&samples, start));
+        let trimmed_tail = samples.split_off(owned_end_after_trimming_room_tone(&samples, start));
         samples.extend(std::iter::repeat_n(0.0, PREVIEW_TAIL_SILENCE_SAMPLES));
         Some(Segment {
             owned_start: start,
             owned_end: samples.len(),
             samples,
+            trimmed_tail,
         })
     }
 
@@ -132,6 +196,7 @@ impl Segmenter {
                 owned_start,
                 owned_end: samples.len(),
                 samples,
+                trimmed_tail: Vec::new(),
             },
             truncated: owned > max_owned,
             audio_samples: self.received,
@@ -344,6 +409,117 @@ mod tests {
         assert_eq!(&tail.samples[..1_600], &[0.2; 1_600]);
         assert!(tail.samples[1_600..].iter().all(|sample| *sample == 0.0));
         assert_eq!(tail.owned_end, tail.samples.len());
+    }
+
+    #[test]
+    fn finish_hands_over_the_tail_it_trimmed() {
+        let mut segmenter = Segmenter::default();
+        let mut audio = vec![0.2; 1_600];
+        audio.extend(std::iter::repeat_n(0.001, 8_000));
+        segmenter.push(&audio);
+        let tail = segmenter.finish().unwrap();
+        assert_eq!(tail.trimmed_tail, vec![0.001; 8_000]);
+
+        let mut loud_to_the_end = Segmenter::default();
+        loud_to_the_end.push(&[0.2; 1_600]);
+        assert!(loud_to_the_end.finish().unwrap().trimmed_tail.is_empty());
+    }
+
+    /// A final segment of 2 s of loud audio whose trimmed tail is 2 048 quiet
+    /// samples (four chunks) holding 1.0, 2.0, 3.0 and 4.0.
+    fn segment_with_a_trimmed_tail() -> Segment {
+        let mut samples = vec![0.2; 32_000];
+        samples.extend(std::iter::repeat_n(0.0, PREVIEW_TAIL_SILENCE_SAMPLES));
+        Segment {
+            owned_start: 0,
+            owned_end: samples.len(),
+            samples,
+            trimmed_tail: (0..4)
+                .flat_map(|chunk| std::iter::repeat_n(chunk as f32 + 1.0, 512))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn speech_in_the_trimmed_tail_ends_at_its_last_speech_chunk() {
+        let segment = segment_with_a_trimmed_tail();
+        // Chunks holding 1.0 and 2.0 are speech; 3.0 and 4.0 are room tone.
+        let mut heard = Vec::new();
+        let end = segment
+            .speech_in_trimmed_tail(|chunk| {
+                heard.push(chunk[0]);
+                Ok::<f32, ()>(if chunk[0] == 1.0 || chunk[0] == 2.0 {
+                    0.9
+                } else {
+                    0.1
+                })
+            })
+            .unwrap();
+        assert_eq!(end, 1_024);
+        assert_eq!(
+            heard.len(),
+            31 + 4,
+            "one second of kept audio is replayed first, then the tail"
+        );
+        assert!(heard[..31].iter().all(|sample| *sample == 0.2));
+        assert_eq!(heard[31..], [1.0, 2.0, 3.0, 4.0]);
+
+        let none = segment
+            .speech_in_trimmed_tail(|_| Ok::<f32, ()>(0.1))
+            .unwrap();
+        assert_eq!(none, 0, "room tone stays trimmed");
+        assert!(segment.speech_in_trimmed_tail(|_| Err(())).is_err());
+    }
+
+    #[test]
+    fn a_part_chunk_at_the_end_of_the_tail_is_padded_and_counted_to_its_real_end() {
+        let mut segment = segment_with_a_trimmed_tail();
+        segment.trimmed_tail.truncate(700);
+        let mut lengths = Vec::new();
+        let end = segment
+            .speech_in_trimmed_tail(|chunk| {
+                lengths.push(chunk.len());
+                Ok::<f32, ()>(0.9)
+            })
+            .unwrap();
+        assert_eq!(end, 700);
+        assert!(lengths.iter().all(|length| *length == 512));
+    }
+
+    #[test]
+    fn a_segment_without_a_trimmed_tail_asks_nothing_of_the_voice_model() {
+        let mut segment = segment_with_a_trimmed_tail();
+        segment.trimmed_tail.clear();
+        let end = segment
+            .speech_in_trimmed_tail(|_| -> Result<f32, ()> { panic!("not asked") })
+            .unwrap();
+        assert_eq!(end, 0);
+    }
+
+    #[test]
+    fn restoring_the_tail_puts_it_back_before_the_silent_runout() {
+        let segment = segment_with_a_trimmed_tail();
+        let restored = segment.restoring_tail(1_024);
+        assert_eq!(
+            restored.samples.len(),
+            32_000 + 1_024 + PREVIEW_TAIL_SILENCE_SAMPLES
+        );
+        assert_eq!(&restored.samples[..32_000], &[0.2; 32_000][..]);
+        assert_eq!(&restored.samples[32_000..32_512], &[1.0; 512][..]);
+        assert_eq!(&restored.samples[32_512..33_024], &[2.0; 512][..]);
+        assert!(
+            restored.samples[33_024..]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+        assert_eq!(restored.owned_end, restored.samples.len());
+        assert_eq!(restored.owned_start, segment.owned_start);
+        assert_eq!(restored.trimmed_tail.len(), 1_024, "the rest stays out");
+
+        assert_eq!(
+            segment.restoring_tail(usize::MAX).samples.len(),
+            32_000 + 2_048 + PREVIEW_TAIL_SILENCE_SAMPLES
+        );
     }
 
     #[test]

@@ -5,6 +5,14 @@ use serde_json::{Value, json};
 use std::{io::Write, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// Longest command accepted, newline excluded (64 KiB). A `start` may carry a
+/// vocabulary; engines before v0.1.14 stopped at 4096 bytes.
+pub(super) const MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+/// Abilities added without a protocol bump, named in every reply so a client
+/// can tell whether this engine has them before relying on one.
+pub(super) const FEATURES: [&str; 3] = ["vocabulary", "early_start", "capture_lost"];
+
 #[derive(Deserialize, Debug, PartialEq)]
 pub(super) struct Command {
     pub command: String,
@@ -18,6 +26,10 @@ pub(super) struct Command {
     /// microphone closes if no `start` follows within a few seconds.
     #[serde(default)]
     pub keep_warm: bool,
+    /// `start` only (v0.1.14+): words and names to favour while decoding this
+    /// session. Absent or empty decodes exactly as before.
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
 }
 
 impl Command {
@@ -27,6 +39,7 @@ impl Command {
             session_id: None,
             partials: false,
             keep_warm: false,
+            vocabulary: Vec::new(),
         }
     }
 }
@@ -54,18 +67,20 @@ pub(super) async fn read_command(stream: &mut (impl AsyncRead + Unpin)) -> Resul
         if byte == b'\n' {
             break;
         }
-        anyhow::ensure!(bytes.len() < 4096, "Command is too large");
+        anyhow::ensure!(bytes.len() < MAX_COMMAND_BYTES, "Command is too large");
         bytes.push(byte);
     }
     Ok(bytes)
 }
 
 pub(super) fn acknowledged(state: &str, session_id: Option<&str>) -> Value {
-    json!({"status": "ok", "state": state, "session_id": session_id, "protocol_version": DAEMON_PROTOCOL_VERSION})
+    json!({"status": "ok", "state": state, "session_id": session_id,
+        "protocol_version": DAEMON_PROTOCOL_VERSION, "features": FEATURES})
 }
 
 pub(super) fn error(message: impl std::fmt::Display) -> Value {
-    json!({"status": "error", "message": message.to_string(), "protocol_version": DAEMON_PROTOCOL_VERSION})
+    json!({"status": "error", "message": message.to_string(),
+        "protocol_version": DAEMON_PROTOCOL_VERSION, "features": FEATURES})
 }
 
 pub(super) fn session_started(session_id: &str) -> Value {
@@ -147,6 +162,7 @@ pub(crate) fn completion(result: &SessionResult, session_id: &str) -> Value {
     json!({"type": "complete", "session_id": session_id, "status": status,
         "text": result.text, "failed_segments": result.failed_segments,
         "dropped_samples": result.dropped_samples, "message": result.message,
+        "capture_lost": result.capture_lost,
         "duration": result.duration, "inference_time": result.inference_time,
         "stages": {"vad": result.stages.vad, "mel": result.stages.mel,
             "encoder": result.stages.encoder, "decoder": result.stages.decoder}})
@@ -216,8 +232,10 @@ mod tests {
         }
         assert_eq!(
             acknowledged("idle", None),
-            json!({"status":"ok", "state":"idle", "session_id":null, "protocol_version":DAEMON_PROTOCOL_VERSION})
+            json!({"status":"ok", "state":"idle", "session_id":null, "protocol_version":DAEMON_PROTOCOL_VERSION,
+                "features":["vocabulary", "early_start", "capture_lost"]})
         );
+        assert_eq!(error("invalid")["features"], json!(FEATURES));
         assert!(error("invalid").get("session_id").is_none());
     }
 
@@ -347,14 +365,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn start_can_name_words_to_favour() {
+        let plain = parse_command(br#"{"command":"start","session_id":"a"}"#).unwrap();
+        assert!(plain.vocabulary.is_empty());
+        let named = parse_command(
+            br#"{"command":"start","session_id":"a","vocabulary":["Superkeet","Visual Studio Code"]}"#,
+        )
+        .unwrap();
+        assert_eq!(named.vocabulary, ["Superkeet", "Visual Studio Code"]);
+        assert!(Command::bare("start").vocabulary.is_empty());
+    }
+
+    #[test]
+    fn completion_says_when_the_microphone_was_lost() {
+        let lost = SessionResult {
+            text: "what was heard".into(),
+            message: Some("Audio capture disconnected".into()),
+            capture_lost: true,
+            ..Default::default()
+        };
+        let event = completion(&lost, "id");
+        assert_eq!(event["capture_lost"], true);
+        assert_eq!(event["status"], "partial");
+        assert_eq!(
+            completion(&SessionResult::default(), "id")["capture_lost"],
+            false
+        );
+    }
+
     #[tokio::test]
-    async fn command_limit_accepts_exactly_4096_bytes_and_rejects_more() {
-        let allowed = vec![b'x'; 4096];
+    async fn command_limit_accepts_exactly_its_size_and_rejects_more() {
+        let allowed = vec![b'x'; MAX_COMMAND_BYTES];
         assert_eq!(
             read_command(&mut allowed.as_slice()).await.unwrap().len(),
-            4096
+            MAX_COMMAND_BYTES
         );
-        let oversized = vec![b'x'; 4097];
+        let oversized = vec![b'x'; MAX_COMMAND_BYTES + 1];
         assert!(read_command(&mut oversized.as_slice()).await.is_err());
         assert!(read_command(&mut &b""[..]).await.is_err());
     }

@@ -128,7 +128,7 @@ parakeet serve [OPTIONS]
 Options:
   --socket <PATH>      Unix socket path [default: ~/Library/Application Support/parakeet/run/daemon.sock]
   --pid-file <PATH>    PID file path [default: ~/Library/Application Support/parakeet/run/daemon.pid]
-  --device <NAME>      Audio input device
+  --device <NAME>      Audio input device, or file:<WAV> to play a file as the microphone (testing)
   --model-dir <PATH>   Directory containing model files
   --clipboard          Copy transcription to clipboard (via pbcopy)
   --coreml             Enable CoreML acceleration (experimental)
@@ -165,7 +165,7 @@ The model loader auto-detects which variant is present and prefers FP16 > INT8 >
 
 ## Daemon Mode
 
-The `serve` command starts a background process that loads the model once and waits for commands. This avoids the ~1 second model load time on each invocation, making it ideal for hotkey-triggered dictation.
+The `serve` command starts a background process that loads the model once and waits for commands. This avoids the ~1 second model load time on each invocation, making it ideal for hotkey-triggered dictation. The socket opens before the model has loaded, and a `start` sent meanwhile records straight away.
 
 ### Socket Commands
 
@@ -200,6 +200,14 @@ JSON format is also accepted:
 ```bash
 echo '{"command":"toggle"}' | nc -U "$PARAKEET_SOCKET"
 ```
+
+A JSON `start` can name words to favour while decoding, such as product names the model would otherwise spell by ear:
+
+```bash
+echo '{"command":"start","vocabulary":["Superkeet","Tailscale"]}' | nc -U "$PARAKEET_SOCKET"
+```
+
+A listed word is written with your spelling wherever the model hears it, including where the everyday word was meant. [docs/session-protocol.md](docs/session-protocol.md#vocabulary-v0114) describes the rules and what was measured.
 
 ### Signal Control
 

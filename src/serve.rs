@@ -45,6 +45,8 @@ struct Job {
     previews: Receiver<Preview>,
     /// Where the worker records how much audio its newest preview decode heard.
     decoded: Arc<AtomicUsize>,
+    /// Words to favour while decoding this session.
+    vocabulary: Vec<String>,
     response: Option<tokio::sync::oneshot::Sender<Value>>,
 }
 
@@ -112,6 +114,7 @@ impl DaemonContext {
                 receiver,
                 previews,
                 decoded,
+                vocabulary: request.vocabulary,
                 response: capture_mode.then_some(response_tx),
             })
             .is_err()
@@ -269,17 +272,46 @@ pub async fn run_serve(
     _verbose: bool,
     coreml: bool,
 ) -> Result<()> {
-    let (vad_path, recognizer) = load_recognizer_timed(model_dir, coreml).await?;
+    let started = std::time::Instant::now();
+    let vad_path = vad::ensure_vad_model(model_dir).await?;
+    let checked = started.elapsed();
     let (_files, listener) = runtime::RuntimeFiles::bind(socket, pid).await?;
     let state = State::default();
     let (jobs, receiver) = crossbeam_channel::bounded(1);
-    let worker_state = state.clone();
-    std::thread::spawn(move || worker::run(recognizer, receiver, worker_state, clipboard));
+    let shutdown = Arc::new(Notify::new());
+    // The socket is open before the model is loaded: a `start` that arrives
+    // meanwhile opens the microphone at once and its audio waits in the
+    // session's queue, so a recording asked for while the engine is still
+    // starting loses only the time it takes to open the device, not the load.
+    let load_failed = Arc::new(AtomicBool::new(false));
+    {
+        let (worker_state, model_dir, vad_path) =
+            (state.clone(), model_dir.to_owned(), vad_path.clone());
+        let (shutdown, load_failed) = (shutdown.clone(), load_failed.clone());
+        std::thread::spawn(
+            move || match Recognizer::load(&model_dir, &vad_path, coreml) {
+                Ok(recognizer) => {
+                    eprintln!(
+                        "Model loaded in {:.3}s (VAD check {:.3}s, recognizer {:.3}s)",
+                        started.elapsed().as_secs_f64(),
+                        checked.as_secs_f64(),
+                        (started.elapsed() - checked).as_secs_f64()
+                    );
+                    worker::run(recognizer, receiver, worker_state, clipboard)
+                }
+                Err(error) => {
+                    eprintln!("Could not load the speech model: {error:#}");
+                    load_failed.store(true, Ordering::SeqCst);
+                    shutdown.notify_one();
+                }
+            },
+        );
+    }
     let context = DaemonContext {
         state,
         jobs,
         device: device.clone(),
-        shutdown: Arc::new(Notify::new()),
+        shutdown,
         vad_path,
         warm: WarmSlot::default(),
     };
@@ -314,6 +346,10 @@ pub async fn run_serve(
     {
         session.control.store(CANCEL, Ordering::SeqCst);
     }
+    anyhow::ensure!(
+        !load_failed.load(Ordering::SeqCst),
+        "The speech model could not be loaded"
+    );
     Ok(())
 }
 
@@ -346,8 +382,16 @@ pub async fn replay(
     model_dir: &Path,
     coreml: bool,
     partials: bool,
+    vocabulary: &[String],
 ) -> Result<SessionResult> {
     let (vad_path, mut recognizer) = load_recognizer_timed(model_dir, coreml).await?;
+    let spelled = recognizer.set_vocabulary(vocabulary);
+    if !vocabulary.is_empty() {
+        eprintln!(
+            "Vocabulary: {spelled} of {} terms can be favoured",
+            vocabulary.len()
+        );
+    }
     let samples = crate::audio::load_wav_file(file, false)?;
     let mut segmenter = Segmenter::default();
     let mut ticker = partials.then(|| Ticker::new(load_silence(&vad_path)));
@@ -495,6 +539,7 @@ mod tests {
                         session_id: Some("new".into()),
                         partials: false,
                         keep_warm: false,
+                        vocabulary: Vec::new(),
                     })
                     .await
                     .is_err()
@@ -511,6 +556,7 @@ mod tests {
                     session_id: Some("original".into()),
                     partials: false,
                     keep_warm: true,
+                    vocabulary: Vec::new(),
                 })
                 .await
                 .unwrap();
